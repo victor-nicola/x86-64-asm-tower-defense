@@ -1,5 +1,3 @@
-.section .note.GNU-stack,"",@progbits
-
 .section .data
 init_error: .asciz "SDL_Init Error: %s\n"
 create_window_error: .asciz "SDL_CreateWindow Error: %s\n"
@@ -73,17 +71,17 @@ main:
     pushq %rbp
     movq %rsp, %rbp
 
-    # allocate space for SDL_Event, text engine
+    # allocate space for SDL_Rect, text engine (144 bytes keeps 16-byte stack alignment)
     subq $144, %rsp
-    # 128 for SDL_Event (-128 to -1)
+    # 16 for SDL_Rect (-16 to -1): x=-16(%rbp), y=-12(%rbp), w=-8(%rbp), h=-4(%rbp)
     # 8 for text engine (-136 to -129)
 
     # 1st arg: SDL_INIT_VIDEO (0x20)
     movl $0x20, %edi
     call SDL_Init
 
-    # check return value for error (0 is failure)
-    cmpl $0, %eax
+    # check return value for error (false/0 is failure)
+    testb %al, %al
     jne create_window # if success, jump to creating window
 
     call SDL_GetError # get the error string address in %rax
@@ -97,12 +95,35 @@ main:
     jmp cleanup_exit
 
 create_window:
-    # SDL_Window* win = SDL_CreateWindow("some title", 0, 0, SDL_WINDOW_FULLSCREEN);
-    
-    movl $0, %eax
+    # Query primary display bounds so initial floating/fullscreen dimensions are valid
+    # across Wayland (xdg-toplevel & libdecor), X11/XWayland, KMSDRM, and dummy backends.
+    movl $1920, -8(%rbp)
+    movl $1080, -4(%rbp)
+
+    call SDL_GetPrimaryDisplay
+    cmpl $0, %eax
+    je .do_create_window
+
+    movl %eax, %edi
+    leaq -16(%rbp), %rsi
+    call SDL_GetDisplayBounds
+    testb %al, %al
+    je .restore_default_bounds
+
+    cmpl $0, -8(%rbp)
+    jle .restore_default_bounds
+    cmpl $0, -4(%rbp)
+    jg .do_create_window
+
+.restore_default_bounds:
+    movl $1920, -8(%rbp)
+    movl $1080, -4(%rbp)
+
+.do_create_window:
+    # SDL_Window* win = SDL_CreateWindow("Assembly Game!", w, h, SDL_WINDOW_FULLSCREEN);
     leaq window_title(%rip), %rdi
-    movl $0, %esi
-    movl $0, %edx
+    movl -8(%rbp), %esi
+    movl -4(%rbp), %edx
     movl $0x1, %ecx
     
     # need to save the window pointer
@@ -128,8 +149,7 @@ create_window:
 create_renderer:
     # SDL_Renderer* ren = SDL_CreateRenderer(win, NULL);
     movq game_win(%rip), %rdi
-    movl $0, %esi
-    movl $0x6, %edx # flags (0x6 = ACCELERATED | PRESENTVSYNC)
+    xorl %esi, %esi
     
     call SDL_CreateRenderer
     movq %rax, game_ren(%rip) # save renderer pointer
@@ -155,31 +175,47 @@ create_renderer:
     jmp cleanup_exit
 
 get_window_size:
-    .wait_for_resize:
-        leaq -128(%rbp), %rdi # place to put the SDL_Event
-        call SDL_PollEvent
-        cmpl $0, %eax # check if SDL_PollEvent returned 0 (no event)
-        je .wait_for_resize # if no event loop again
+    # Wait for pending asynchronous window/fullscreen transitions (Wayland, X11, etc.)
+    movq game_win(%rip), %rdi
+    call SDL_SyncWindow
 
-        # check if the event type is SDL_EVENT_WINDOW_RESIZED
-        cmpl $0x206, -128(%rbp)
-        jne .wait_for_resize
+    # Pump backend/libdecor events so window and renderer dimensions are finalized
+    call SDL_PumpEvents
 
+    movq game_ren(%rip), %rdi
+    leaq window_width(%rip), %rsi
+    leaq window_height(%rip), %rdx
+    call SDL_GetRenderOutputSize
+    testb %al, %al
+    je .fallback_window_pixel_size
+    cmpl $0, window_width(%rip)
+    jle .fallback_window_pixel_size
+    cmpl $0, window_height(%rip)
+    jg .window_size_ready
+
+.fallback_window_pixel_size:
     movq game_win(%rip), %rdi # window
     leaq window_width(%rip), %rsi
     leaq window_height(%rip), %rdx
     call SDL_GetWindowSizeInPixels
+    testb %al, %al
+    je .window_size_error
 
+    cmpl $0, window_width(%rip)
+    jle .window_size_error
+    cmpl $0, window_height(%rip)
+    jle .window_size_error
+
+.window_size_ready:
     # calculate font size based on window width
     movl window_width(%rip), %eax
     cvtsi2ssl %eax, %xmm0
     movss font_size_percentage(%rip), %xmm1
     mulss %xmm1, %xmm0
     movss %xmm0, font_size(%rip)
+    jmp init_ttf
 
-    cmp $0, %rax
-    jne init_ttf # if success, jump to TTF init
-
+.window_size_error:
     # SDL_DestroyRenderer(ren);
     movq game_ren(%rip), %rdi
     call SDL_DestroyRenderer
@@ -197,7 +233,7 @@ get_window_size:
 init_ttf:
     call TTF_Init
 
-    cmpl $0, %eax
+    testb %al, %al
     jne make_text_engine
 
     call SDL_GetError
@@ -225,7 +261,7 @@ make_text_engine:
     call TTF_CreateRendererTextEngine
     movq %rax, -136(%rbp)
 
-    cmpl $0, %eax
+    cmpq $0, %rax
     jne load_font
 
     call SDL_GetError
@@ -233,6 +269,8 @@ make_text_engine:
     leaq ttf_create_text_engine(%rip), %rdi
     movl $0, %eax
     call printf
+
+    call TTF_Quit
 
     # SDL_DestroyRenderer(ren);
     movq game_ren(%rip), %rdi
@@ -264,7 +302,9 @@ load_font:
     call printf
 
     movq -136(%rbp), %rdi
-    call TTF_DestroySurfaceTextEngine
+    call TTF_DestroyRendererTextEngine
+
+    call TTF_Quit
 
     # SDL_DestroyRenderer(ren);
     movq game_ren(%rip), %rdi
@@ -274,7 +314,6 @@ load_font:
     movq game_win(%rip), %rdi
     call SDL_DestroyWindow
 
-    call TTF_Quit
     call SDL_Quit
 
     # return 1 on error
@@ -289,7 +328,7 @@ make_text:
     call TTF_CreateText
     movq %rax, game_text(%rip)
 
-    cmpl $0, %eax
+    cmpq $0, %rax
     jne call_game_loop
 
     call SDL_GetError
@@ -297,9 +336,14 @@ make_text:
     leaq ttf_create_text(%rip), %rdi
     movl $0, %eax
     call printf
-    
+
+    movq game_font(%rip), %rdi
+    call TTF_CloseFont
+
     movq -136(%rbp), %rdi
-    call TTF_DestroySurfaceTextEngine
+    call TTF_DestroyRendererTextEngine
+
+    call TTF_Quit
 
     # SDL_DestroyRenderer(ren);
     movq game_ren(%rip), %rdi
@@ -319,14 +363,14 @@ call_game_loop:
     call game_loop
 
 cleanup:
+    movq game_text(%rip), %rdi
+    call TTF_DestroyText
+
     movq game_font(%rip), %rdi
     call TTF_CloseFont
 
     movq -136(%rbp), %rdi
-    call TTF_DestroySurfaceTextEngine
-
-    movq game_text(%rip), %rdi
-    call TTF_DestroyText
+    call TTF_DestroyRendererTextEngine
 
     call TTF_Quit
 
@@ -348,3 +392,6 @@ cleanup_exit:
     movq %rbp, %rsp
     popq %rbp
     ret
+
+# this directive ensures the stack is not executable for security reasons
+.section .note.GNU-stack,"",@progbits

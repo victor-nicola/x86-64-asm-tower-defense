@@ -1,5 +1,3 @@
-.section .note.GNU-stack,"",@progbits
-
 .section .data
 
 .play_button_y: .long 0
@@ -209,75 +207,86 @@ render_menu:
         movq $0x00000000, %rsi
         call SDL_SetRenderDrawBlendMode
 
-        # process input
-        leaq -144(%rbp), %rdi # place to put the SDL_Event
-        call SDL_PollEvent
-        cmpl $0, %eax # check if SDL_PollEvent returned 0 (no event)
-        je .show_menu # if no event loop again
+        # process all queued input events before presenting the frame
+        .menu_poll_loop:
+            leaq -144(%rbp), %rdi # place to put the SDL_Event
+            call SDL_PollEvent
+            testb %al, %al # check if SDL_PollEvent returned false (no event)
+            je .show_menu # queue drained -> present frame
 
-        # check if the event type is SDL_QUIT
-        cmpl $0x100, -144(%rbp)
-        je .quit_game
+            # convert mouse/touch coordinates from window space to render pixels
+            movq game_ren(%rip), %rdi
+            leaq -144(%rbp), %rsi
+            call SDL_ConvertEventToRenderCoordinates
 
-        # check if the event type is SDL_EVENT_MOUSE_BUTTON_DOWN
-        cmpl $0x401, -144(%rbp)
-        jne .show_menu
+            # check if the event type is SDL_EVENT_QUIT
+            cmpl $0x100, -144(%rbp)
+            je .quit_game
 
-        # the button value is stored with a 24 byte offset from the SDL_Event address
-        cmpb $1, -120(%rbp) # if the left mouse button was pressed
-        jne .show_menu
+            # check if ESC key was pressed to close the pause menu
+            cmpl $0x300, -144(%rbp)
+            jne .check_menu_mouse
+            cmpb $0, -107(%rbp) # ignore key repeat (offset 37 from -144)
+            jne .menu_poll_loop
+            cmpl $0x0000001b, -116(%rbp) # key at offset 28 from -144
+            je .go_back
+            jmp .menu_poll_loop
 
-        # test which menu button was clicked
-        # the x value is stored with a 28 byte offset from the SDL_Event address
-        cvttss2si -116(%rbp), %eax
-        # the y value is stored with a 32 byte offset from the SDL_Event address
-        cvttss2si -112(%rbp), %ecx
+        .check_menu_mouse:
+            # check if the event type is SDL_EVENT_MOUSE_BUTTON_DOWN
+            cmpl $0x401, -144(%rbp)
+            jne .menu_poll_loop
 
-        # x in eax
-        # y in ecx
-        # lower y button bound in label
-        # upper y button bound in %edx
-        # lower x button bound in label
-        # upper x button bount in %r8
-        movl .button_x(%rip), %r8d
-        addl .button_w(%rip), %r8d
+            # the button value is stored with a 24 byte offset from the SDL_Event address
+            cmpb $1, -120(%rbp) # if the left mouse button was pressed
+            jne .menu_poll_loop
 
-        # get play bound
-        movl .play_button_y(%rip), %edx
-        addl .button_h(%rip), %edx
+            # test which menu button was clicked
+            # the x value is stored with a 28 byte offset from the SDL_Event address
+            cvttss2si -116(%rbp), %eax
+            # the y value is stored with a 32 byte offset from the SDL_Event address
+            cvttss2si -112(%rbp), %ecx
 
-        # test for play
-        cmpl .play_button_y(%rip), %ecx
-        jl .show_menu
+            # x in eax, y in ecx
+            movl .button_x(%rip), %r8d
+            addl .button_w(%rip), %r8d
 
-        cmpl .button_x(%rip), %eax
-        jl .show_menu
+            # get play bound
+            movl .play_button_y(%rip), %edx
+            addl .button_h(%rip), %edx
 
-        cmpl %r8d, %eax
-        jg .show_menu
+            # test for play
+            cmpl .play_button_y(%rip), %ecx
+            jl .menu_poll_loop
 
-        cmpl %edx, %ecx
-        jl .go_back
+            cmpl .button_x(%rip), %eax
+            jl .menu_poll_loop
 
-        # get quit bound
-        movl .quit_button_y(%rip), %edx
-        addl .button_h(%rip), %edx
-        
-        # test for quit
-        cmpl .quit_button_y(%rip), %ecx
-        jl .show_menu
+            cmpl %r8d, %eax
+            jg .menu_poll_loop
 
-        cmpl %edx, %ecx
-        jl .quit_game
+            cmpl %edx, %ecx
+            jl .go_back
 
-        jmp .show_menu
+            # get quit bound
+            movl .quit_button_y(%rip), %edx
+            addl .button_h(%rip), %edx
+            
+            # test for quit
+            cmpl .quit_button_y(%rip), %ecx
+            jl .menu_poll_loop
+
+            cmpl %edx, %ecx
+            jl .quit_game
+
+            jmp .menu_poll_loop
 
         .go_back:
-            movq $0, %rax
+            movq $0, %rbx
             jmp .menu_loop_end
 
         .quit_game:
-            movq $-1, %rax
+            movq $-1, %rbx
             jmp .menu_loop_end
 
         .show_menu:
@@ -285,12 +294,28 @@ render_menu:
             movq game_ren(%rip), %rdi
             call SDL_RenderPresent
             jmp .menu_loop
-
-        jmp .menu_loop
     
     .menu_loop_end:
+        movq play_button(%rip), %rdi
+        cmpq $0, %rdi
+        je .destroy_quit_button
+        call SDL_DestroyTexture
+        movq $0, play_button(%rip)
+
+    .destroy_quit_button:
+        movq quit_button(%rip), %rdi
+        cmpq $0, %rdi
+        je .menu_return
+        call SDL_DestroyTexture
+        movq $0, quit_button(%rip)
+
+    .menu_return:
+        movq %rbx, %rax
         popq %rbx
         addq $152, %rsp # deallocate stack space
         movq %rbp, %rsp
         popq %rbp
         ret
+
+# this directive ensures the stack is not executable for security reasons
+.section .note.GNU-stack,"",@progbits

@@ -1,4 +1,3 @@
-.section .note.GNU-stack,"",@progbits
 .data
 samecardcounter: .long 1
 group1_size: .long 0
@@ -36,7 +35,7 @@ rand52:
         movl (%rsp), %eax
 
         cmpl $0xFFFFFFD0, %eax
-        jge get_random_loop
+        jae get_random_loop
 
         xorl %edx, %edx
         movl $52, %ecx
@@ -200,9 +199,13 @@ get_poker_hand:
     pushq %r13
     pushq %r14
 
+    # Stack layout below saved %rbx(-8), %r12(-16), %r13(-24), %r14(-32):
+    # -64(%rbp)  .. -45(%rbp):  cards[5] (20 bytes)
+    # -96(%rbp)  .. -77(%rbp):  ranks[5] (20 bytes)
+    # -256(%rbp) .. -97(%rbp):  card_paths[5][32] (160 bytes)
     subq $240, %rsp
 
-    leaq -40(%rbp), %rdi
+    leaq -64(%rbp), %rdi
     call rand5_unique_sorted 
 
     movq %rax, %r12
@@ -211,7 +214,7 @@ get_poker_hand:
     sprintf_loop:
         movq %rbx, %rdi
         imulq $32, %rdi
-        leaq -80(%rbp), %rsi
+        leaq -256(%rbp), %rsi
         addq %rsi, %rdi
         leaq bmpfmt(%rip), %rsi
         movl (%r12, %rbx, 4), %edx
@@ -221,12 +224,12 @@ get_poker_hand:
         cmpq $5, %rbx
         jl sprintf_loop
 
-    leaq -80(%rbp), %rdi
+    leaq -256(%rbp), %rdi
     call render_hand
 
     movq %rax, %r15
 
-    leaq -60(%rbp), %r13
+    leaq -96(%rbp), %r13
     xorq %rbx, %rbx
     create_rank_array_loop:
         movl (%r12, %rbx, 4), %eax
@@ -383,3 +386,6 @@ end_getpoker_hand:
     movq %rbp, %rsp
     popq %rbp
     ret
+
+# this directive ensures the stack is not executable for security reasons
+.section .note.GNU-stack,"",@progbits
